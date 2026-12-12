@@ -8,7 +8,7 @@ Copy these fields into My Agents → List an agent, or a template's Listing ▾ 
 | Category | Code & Dev Tools |
 | Publisher name | The name you want on the card. The console requires it and it is not copied from the template. |
 | Tags | code-scanning, security, go, rust, code-quality |
-| Model to display | `Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8` (the form asks for one). The description names both models. |
+| Model to display | Qwen3.8-Max (the form asks for one). The description names both models. |
 | Documentation link | The public repository URL, once the repo is published. |
 
 ## Short description
@@ -32,7 +32,20 @@ The Rust agent is a second binary. Go sends it JSON and reads JSON back. It look
 
 The report lists severity counts, files scanned, wall-clock time per agent, and token counts copied from each model response. Null means the response omitted that number. Mock mode uses no key, labels those calls mock, and does not invent counts.
 
-No credential to supply. Agentbox injects GMI_MAAS_API_KEY when a model is attached. Optional text variables QUALITY_MODEL and VULN_MODEL override the defaults: Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 and deepseek-ai/DeepSeek-V4-Pro. Do not use an injected GMI_MODELS value. It can be an internal id.
+No credential to supply. Agentbox injects GMI_MAAS_API_KEY when a model is attached. Optional text variables QUALITY_MODEL and VULN_MODEL override the defaults: Qwen/Qwen3.8-Max and deepseek-ai/DeepSeek-V4-Pro. Do not use an injected GMI_MODELS value. It can be an internal id.
 
 This is a heuristic assistant, not a full static-analysis product.
 ```
+
+## Template fields
+
+These are not listing copy. They are the register-template values for this image.
+
+| Field | Value |
+| --- | --- |
+| Image URL | `ghcr.io/adithyalearnings/twin-scan:v0.1.1` |
+| Requires sign-in | Off. The package is public. |
+| Start Command | `/usr/local/bin/twin-scan` |
+| Internal port | `8080` |
+| `QUALITY_MODEL` | `Qwen/Qwen3.8-Max` (optional; this is the image default) |
+| `VULN_MODEL` | `deepseek-ai/DeepSeek-V4-Pro` (optional; this is the image default) |

@@ -14,6 +14,7 @@ pub struct TriageConfig {
     pub base_url: String,
     pub api_key: String,
     pub timeout: std::time::Duration,
+    pub max_tokens: u32,
 }
 
 const SYSTEM: &str = "You triage static-analysis security findings. \
@@ -43,7 +44,10 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
             let mut call = model::mock_call(&cfg.model, 0);
             call.mock = false;
             call.usage_source = "absent".to_string();
-            call.error = "GMI_MAAS_API_KEY is not set".to_string();
+            call.error = format!(
+                "GMI_MAAS_API_KEY is not set path={}",
+                model::chat_path(&cfg.base_url)
+            );
             calls.push(call);
             continue;
         }
@@ -69,6 +73,7 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
             SYSTEM,
             &user,
             cfg.timeout,
+            cfg.max_tokens,
         );
         if completion.call.error.is_empty() {
             apply_model_json(chunk, &completion.content);
@@ -79,7 +84,8 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
 }
 
 fn apply_mock(finding: &mut Finding) {
-    let (verdict, severity, fix) = mock_judgement(&finding.rule, &finding.snippet, &finding.heuristic_severity);
+    let (verdict, severity, fix) =
+        mock_judgement(&finding.rule, &finding.snippet, &finding.heuristic_severity);
     finding.verdict = verdict;
     finding.severity = severity;
     finding.fix = fix;
@@ -95,12 +101,16 @@ fn mock_judgement(rule: &str, snippet: &str, heuristic: &str) -> (String, String
         );
     }
     if rule == "weak_crypto" {
-        if text.contains("password") || text.contains("passwd") || text.contains("secret") || text.contains("token")
+        if text.contains("password")
+            || text.contains("passwd")
+            || text.contains("secret")
+            || text.contains("token")
         {
             return (
                 "real".to_string(),
                 "high".to_string(),
-                "Hash passwords with bcrypt, scrypt, or Argon2, and use crypto/rand for tokens.".to_string(),
+                "Hash passwords with bcrypt, scrypt, or Argon2, and use crypto/rand for tokens."
+                    .to_string(),
             );
         }
         if text.contains("checksum") || text.contains("integrity") || text.contains("etag") {
@@ -113,14 +123,11 @@ fn mock_judgement(rule: &str, snippet: &str, heuristic: &str) -> (String, String
         return (
             "unsure".to_string(),
             "medium".to_string(),
-            "Replace MD5 or SHA-1 if this value guards a password, token, or security decision.".to_string(),
+            "Replace MD5 or SHA-1 if this value guards a password, token, or security decision."
+                .to_string(),
         );
     }
-    (
-        "real".to_string(),
-        heuristic.to_string(),
-        fix_for(rule),
-    )
+    ("real".to_string(), heuristic.to_string(), fix_for(rule))
 }
 
 fn fix_for(rule: &str) -> String {
@@ -214,6 +221,7 @@ mod tests {
             base_url: "https://api.gmi-serving.com/v1".to_string(),
             api_key: String::new(),
             timeout: std::time::Duration::from_secs(5),
+            max_tokens: 4096,
         }
     }
 
@@ -228,8 +236,12 @@ mod tests {
             "    return open(os.path.join(base, name))\n",
         );
         let mut findings = scan_source("app.py", src);
-        assert!(findings.iter().any(|f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("password")));
-        assert!(findings.iter().any(|f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("checksum")));
+        assert!(findings.iter().any(
+            |f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("password")
+        ));
+        assert!(findings.iter().any(
+            |f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("checksum")
+        ));
         assert!(findings.iter().any(|f| f.rule == "path_traversal"));
         let calls = triage(&mut findings, &cfg(true));
         assert_eq!(calls.len(), 1);
@@ -240,15 +252,22 @@ mod tests {
         assert_eq!(calls[0].total_tokens, None);
         let password = findings
             .iter()
-            .find(|f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("password"))
+            .find(|f| {
+                f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("password")
+            })
             .unwrap();
         assert_eq!(password.verdict, "real");
         let checksum = findings
             .iter()
-            .find(|f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("checksum"))
+            .find(|f| {
+                f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("checksum")
+            })
             .unwrap();
         assert_eq!(checksum.verdict, "false_positive");
-        let path = findings.iter().find(|f| f.rule == "path_traversal").unwrap();
+        let path = findings
+            .iter()
+            .find(|f| f.rule == "path_traversal")
+            .unwrap();
         assert_eq!(path.verdict, "unsure");
         assert!(!path.fix.is_empty());
     }

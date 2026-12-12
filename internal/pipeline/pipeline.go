@@ -79,6 +79,7 @@ func Run(ctx context.Context, cfg config.Config, in Input) report.Report {
 			Model:        cfg.VulnModel,
 			BaseURL:      cfg.BaseURL,
 			TimeoutSecs:  int(cfg.ModelTimeout.Seconds()),
+			MaxTokens:    cfg.MaxTokens,
 			MaxFiles:     cfg.MaxFiles,
 			MaxFileBytes: cfg.MaxFileBytes,
 		})
@@ -163,10 +164,10 @@ func reviewQuality(ctx context.Context, cfg config.Config, res quality.Result) (
 		call.LatencyMS = 0
 		return nil, []report.ModelCall{call}
 	}
-	client := model.Client{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, HTTP: nil}
+	client := model.Client{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Timeout: cfg.ModelTimeout}
 	mctx, cancel := context.WithTimeout(ctx, cfg.ModelTimeout)
 	defer cancel()
-	content, got := client.Chat(mctx, cfg.QualityModel, qualitySystem, qualityPrompt(res), 1200)
+	content, got := client.Chat(mctx, cfg.QualityModel, qualitySystem, qualityPrompt(res), cfg.MaxTokens)
 	got.Agent = "quality"
 	if got.Error != "" && content == "" {
 		return nil, []report.ModelCall{got}

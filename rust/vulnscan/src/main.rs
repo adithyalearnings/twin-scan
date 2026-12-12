@@ -22,6 +22,12 @@ struct Request {
     max_files: usize,
     #[serde(default = "default_max_file_bytes")]
     max_file_bytes: u64,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: u32,
+}
+
+fn default_max_tokens() -> u32 {
+    4096
 }
 
 fn default_timeout() -> u64 {
@@ -69,6 +75,11 @@ fn main() {
         },
         api_key: std::env::var("GMI_MAAS_API_KEY").unwrap_or_default(),
         timeout: Duration::from_secs(req.timeout_secs.max(1)),
+        max_tokens: if req.max_tokens == 0 {
+            4096
+        } else {
+            req.max_tokens
+        },
     };
     let calls = triage(&mut output.findings, &cfg);
     output.model_calls = calls;
@@ -84,7 +95,10 @@ fn main() {
 
 fn env_flag(key: &str) -> bool {
     matches!(
-        std::env::var(key).unwrap_or_default().to_ascii_lowercase().as_str(),
+        std::env::var(key)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true" | "yes" | "on"
     )
 }

@@ -49,13 +49,16 @@ pub fn complete(
     system: &str,
     user: &str,
     timeout: Duration,
+    max_tokens: u32,
 ) -> Completion {
     let started = Instant::now();
     let url = chat_url(base_url);
+    let path = chat_path(base_url);
+    let max_tokens = if max_tokens == 0 { 4096 } else { max_tokens };
     let payload = serde_json::json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 2000,
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
@@ -64,16 +67,23 @@ pub fn complete(
     let body = payload.to_string();
     let (status, response_body, transport_error) = match post_json(&url, api_key, &body, timeout) {
         Ok(pair) => (pair.0, pair.1, String::new()),
-        Err(err) => (None, String::new(), redact_key(&err, api_key)),
+        Err(err) => (None, String::new(), scrub_key(&err, api_key)),
     };
     let parsed = parse_chat_body(&response_body);
     let mut error = transport_error;
     if error.is_empty() {
-        if let Some(api_err) = parsed.api_error {
+        if parsed.not_json {
+            error = not_json_error(status, &response_body, api_key);
+        } else if let Some(api_err) = parsed.api_error {
             error = api_err;
         } else if status.is_some_and(|code| code >= 400) {
             error = format!("http {}", status.unwrap_or(0));
+        } else if parsed.content.is_empty() && parsed.finish_reason == "length" {
+            error = "model returned empty content with finish_reason length; the token budget was used before an answer. reasoning_content is ignored. Raise SCANNER_MAX_TOKENS (default 4096).".to_string();
         }
+    }
+    if !error.is_empty() {
+        error = format!("{} path={path}", scrub_key(&error, api_key));
     }
     Completion {
         content: parsed.content,
@@ -92,29 +102,63 @@ pub fn complete(
     }
 }
 
+/// Trims a trailing slash and appends `/v1` when the root does not already
+/// end in `/v1`. An empty value uses the GMI default.
+pub fn normalize_base_url(base_url: &str) -> String {
+    let mut s = base_url.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        s = "https://api.gmi-serving.com/v1".to_string();
+    }
+    if !s.to_ascii_lowercase().ends_with("/v1") {
+        s.push_str("/v1");
+    }
+    s
+}
+
 pub fn chat_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    format!("{trimmed}/chat/completions")
+    format!("{}/chat/completions", normalize_base_url(base_url))
+}
+
+pub fn chat_path(base_url: &str) -> String {
+    request_path(&chat_url(base_url))
+}
+
+fn request_path(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let Some(i) = rest.find('/') else {
+        return "/v1/chat/completions".to_string();
+    };
+    let path = &rest[i..];
+    path.split('?').next().unwrap_or(path).to_string()
 }
 
 struct ParsedBody {
     content: String,
     usage: Usage,
     api_error: Option<String>,
+    finish_reason: String,
+    not_json: bool,
 }
 
 fn parse_chat_body(body: &str) -> ParsedBody {
+    if body.trim().is_empty() {
+        return ParsedBody {
+            content: String::new(),
+            usage: absent(),
+            api_error: None,
+            finish_reason: String::new(),
+            not_json: false,
+        };
+    }
     let value: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
             return ParsedBody {
                 content: String::new(),
                 usage: absent(),
-                api_error: if body.trim().is_empty() {
-                    None
-                } else {
-                    Some("response was not json".to_string())
-                },
+                api_error: None,
+                finish_reason: String::new(),
+                not_json: true,
             };
         }
     };
@@ -123,8 +167,14 @@ fn parse_chat_body(body: &str) -> ParsedBody {
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
         .map(|s| s.to_string());
-    let content = value
-        .pointer("/choices/0/message/content")
+    // Only message.content. Null and missing stay empty.
+    // reasoning_content is not read.
+    let content = match value.pointer("/choices/0/message/content") {
+        Some(Value::String(text)) => text.clone(),
+        _ => String::new(),
+    };
+    let finish_reason = value
+        .pointer("/choices/0/finish_reason")
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
@@ -136,7 +186,21 @@ fn parse_chat_body(body: &str) -> ParsedBody {
         content,
         usage,
         api_error,
+        finish_reason,
+        not_json: false,
     }
+}
+
+fn not_json_error(status: Option<u16>, body: &str, api_key: &str) -> String {
+    let snippet = clip_chars(&scrub_key(body.trim(), api_key), 200);
+    match status {
+        Some(code) => format!("http {code} response was not json: {snippet}"),
+        None => format!("response was not json: {snippet}"),
+    }
+}
+
+fn clip_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 fn usage_from_object(usage: &Value) -> Usage {
@@ -180,11 +244,32 @@ fn absent() -> Usage {
     }
 }
 
-fn redact_key(msg: &str, key: &str) -> String {
-    if key.is_empty() {
-        return msg.to_string();
+fn scrub_key(msg: &str, key: &str) -> String {
+    let replaced = if key.is_empty() {
+        msg.to_string()
+    } else {
+        msg.replace(key, "[redacted]")
+    };
+    scrub_bearer(&replaced)
+}
+
+fn scrub_bearer(msg: &str) -> String {
+    let mut result = String::new();
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(at) = lower.find("bearer ") {
+            result.push_str(&rest[..at]);
+            result.push_str("Bearer [redacted]");
+            let after = &rest[at + "bearer ".len()..];
+            let skip = after.find(char::is_whitespace).unwrap_or(after.len());
+            rest = &after[skip..];
+        } else {
+            result.push_str(rest);
+            break;
+        }
     }
-    msg.replace(key, "[redacted]")
+    result
 }
 
 /// POST JSON with curl. The API key is written to a mode-0600 config file,
@@ -230,10 +315,7 @@ pub fn post_json(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
     }
-    let output = Command::new("curl")
-        .arg("--config")
-        .arg(&cfg_path)
-        .output();
+    let output = Command::new("curl").arg("--config").arg(&cfg_path).output();
     let output = match output {
         Ok(output) => output,
         Err(err) => {
@@ -377,13 +459,84 @@ mod tests {
             "sys",
             "user",
             Duration::from_secs(5),
+            4096,
         );
         assert_eq!(completion.call.usage_source, "api", "{:?}", completion.call);
         assert_eq!(completion.call.prompt_tokens, Some(11));
         assert_eq!(completion.call.completion_tokens, Some(4));
         assert_eq!(completion.call.total_tokens, Some(15));
         assert_eq!(completion.call.http_status, Some(200));
-        assert!(completion.call.error.is_empty(), "{}", completion.call.error);
+        assert!(
+            completion.call.error.is_empty(),
+            "{}",
+            completion.call.error
+        );
         assert!(!completion.call.mock);
+    }
+
+    #[test]
+    fn chat_url_accepts_a_root_with_and_without_v1() {
+        assert_eq!(
+            chat_url("https://api.gmi-serving.com"),
+            "https://api.gmi-serving.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://api.gmi-serving.com/"),
+            "https://api.gmi-serving.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://api.gmi-serving.com/v1"),
+            "https://api.gmi-serving.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://api.gmi-serving.com/v1/"),
+            "https://api.gmi-serving.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url(""),
+            "https://api.gmi-serving.com/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_path("https://api.gmi-serving.com"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_path("https://api.gmi-serving.com/v1/"),
+            "/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn empty_content_with_finish_reason_length_is_not_the_reasoning_text() {
+        let parsed = parse_chat_body(
+            r#"{"choices":[{"message":{"content":"","reasoning_content":"the secret reasoning"},"finish_reason":"length"}],"usage":{"prompt_tokens":85,"completion_tokens":5,"total_tokens":90}}"#,
+        );
+        assert!(parsed.content.is_empty());
+        assert!(!parsed.content.contains("secret reasoning"));
+        assert_eq!(parsed.finish_reason, "length");
+        assert!(!parsed.not_json);
+        assert_eq!(parsed.usage.source, "api");
+        assert_eq!(parsed.usage.prompt_tokens, Some(85));
+        assert_eq!(parsed.usage.completion_tokens, Some(5));
+        assert_eq!(parsed.usage.total_tokens, Some(90));
+
+        let null_content = parse_chat_body(
+            r#"{"choices":[{"message":{"content":null,"reasoning_content":"only reasoning"},"finish_reason":"length"}],"usage":{"prompt_tokens":85,"completion_tokens":5,"total_tokens":90}}"#,
+        );
+        assert!(null_content.content.is_empty());
+        assert!(!null_content.content.contains("only reasoning"));
+        assert_eq!(null_content.finish_reason, "length");
+    }
+
+    #[test]
+    fn non_json_error_includes_status_snippet_and_scrubs_the_key() {
+        let key = "super-secret-key-value";
+        let body = format!("gateway {key} blew up Bearer {key} afterwards");
+        let msg = not_json_error(Some(522), &body, key);
+        assert!(!msg.contains(key), "{msg}");
+        assert!(msg.contains("http 522"));
+        assert!(msg.contains("response was not json"));
+        assert!(msg.contains("gateway [redacted]"));
+        assert!(msg.contains("Bearer [redacted]"));
     }
 }

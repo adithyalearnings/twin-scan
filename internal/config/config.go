@@ -9,12 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"twin-scan/internal/model"
 )
 
 const (
-	DefaultQualityModel = "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8"
+	// Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 is still on the model doc page
+	// and was not in the sandbox GET /v1/models list. Qwen/Qwen3.8-Max was.
+	DefaultQualityModel = "Qwen/Qwen3.8-Max"
 	DefaultVulnModel    = "deepseek-ai/DeepSeek-V4-Pro"
-	DefaultBaseURL      = "https://api.gmi-serving.com/v1"
+	DefaultBaseURL      = model.DefaultBaseURL
 )
 
 type Config struct {
@@ -25,6 +29,7 @@ type Config struct {
 	BaseURL      string
 	QualityModel string
 	VulnModel    string
+	MaxTokens    int
 	RustBin      string
 	MaxBytes     int64
 	MaxFiles     int
@@ -44,15 +49,16 @@ func Load() Config {
 		Port:         envInt("PORT", 8080),
 		Mock:         envBool("SCANNER_MOCK"),
 		APIKey:       strings.TrimSpace(os.Getenv("GMI_MAAS_API_KEY")),
-		BaseURL:      strings.TrimRight(env("GMI_MAAS_BASE_URL", DefaultBaseURL), "/"),
+		BaseURL:      model.NormalizeBaseURL(env("GMI_MAAS_BASE_URL", DefaultBaseURL)),
 		QualityModel: env("QUALITY_MODEL", DefaultQualityModel),
 		VulnModel:    env("VULN_MODEL", DefaultVulnModel),
+		MaxTokens:    envInt("SCANNER_MAX_TOKENS", 4096),
 		RustBin:      env("SCANNER_RUST_BIN", "vulnscan"),
 		MaxBytes:     envInt64("SCANNER_MAX_BYTES", 20<<20),
 		MaxFiles:     envInt("SCANNER_MAX_FILES", 1500),
 		MaxFileBytes: envInt64("SCANNER_MAX_FILE_BYTES", 512<<10),
 		FetchTimeout: secs("SCANNER_FETCH_TIMEOUT", 45),
-		ModelTimeout: secs("SCANNER_MODEL_TIMEOUT", 75),
+		ModelTimeout: secs("SCANNER_MODEL_TIMEOUT", 45),
 		JobTimeout:   secs("SCANNER_JOB_TIMEOUT", 180),
 		RustTimeout:  secs("SCANNER_RUST_TIMEOUT", 150),
 		JobDir:       env("SCANNER_JOB_DIR", filepath.Join(os.TempDir(), "twin-scan-jobs")),

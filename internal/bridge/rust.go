@@ -21,6 +21,7 @@ type Request struct {
 	Model        string `json:"model"`
 	BaseURL      string `json:"base_url"`
 	TimeoutSecs  int    `json:"timeout_secs"`
+	MaxTokens    int    `json:"max_tokens"`
 	MaxFiles     int    `json:"max_files"`
 	MaxFileBytes int64  `json:"max_file_bytes"`
 }
