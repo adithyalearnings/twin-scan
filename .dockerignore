@@ -1,0 +1,8 @@
+.git
+.github
+bin
+rust/vulnscan/target
+examples
+scripts
+**/*_test.go
+*.md

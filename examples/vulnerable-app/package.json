@@ -1,0 +1,8 @@
+{
+  "name": "vulnerable-demo",
+  "private": true,
+  "dependencies": {
+    "node-serialize": "0.0.4",
+    "js-yaml": "3.13.1"
+  }
+}

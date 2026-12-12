@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twin Scan</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #efeae2; color: #1a1714; font: 16px/1.45 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width: 880px; margin: 0 auto; padding: 36px 20px 72px; }
+  h1 { font-family: Georgia, "Iowan Old Style", serif; font-weight: 500; font-size: 40px; margin: 0; }
+  .lede { color: #6b645c; max-width: 62ch; }
+  form { display: grid; gap: 12px; background: #f7f4ef; border: 1px solid #e0d9cf; padding: 16px; margin: 20px 0; }
+  label { display: grid; gap: 6px; font-size: 14px; }
+  input[type="url"], input[type="file"] { font: inherit; padding: 8px; background: #fff; border: 1px solid #d5cdc2; }
+  button { font: inherit; background: #b8431f; color: #fff; border: 0; padding: 10px 14px; cursor: pointer; width: fit-content; }
+  button:disabled { opacity: 0.6; cursor: wait; }
+  .status { font-family: ui-monospace, monospace; font-size: 13px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin: 16px 0; }
+  .card { background: #f7f4ef; border: 1px solid #e0d9cf; padding: 10px 12px; }
+  .card b { display: block; font-family: ui-monospace, monospace; font-size: 18px; font-weight: 500; }
+  table { border-collapse: collapse; width: 100%; background: #f7f4ef; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e0d9cf; vertical-align: top; font-size: 14px; }
+  .finding { background: #f7f4ef; border: 1px solid #e0d9cf; padding: 12px 14px; margin: 8px 0; }
+  .sev { font-family: ui-monospace, monospace; font-size: 12px; }
+  .critical, .high { color: #9c2f2f; }
+  .medium { color: #8a4b12; }
+  .low, .info { color: #2f6b4f; }
+  pre { white-space: pre-wrap; background: #1a1714; color: #f4f1ea; padding: 10px; }
+  a { color: #b8431f; }
+  .err { color: #9c2f2f; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Twin Scan</h1>
+  <p class="lede">Two agents, one sandbox. The Go agent checks code quality. The Rust agent looks for vulnerabilities and asks a model to mark each one real, a false positive, or unsure.</p>
+  <form id="scan">
+    <label>Public Git URL
+      <input id="repo" type="url" name="repo_url" placeholder="https://github.com/org/repo" autocomplete="off">
+    </label>
+    <label>or a zip of the tree
+      <input id="file" type="file" name="archive" accept=".zip,application/zip">
+    </label>
+    <button id="go" type="submit">Scan</button>
+    <div class="status" id="status"></div>
+  </form>
+  <div id="out"></div>
+</main>
+<script>
+const statusEl = document.querySelector("#status");
+const out = document.querySelector("#out");
+const button = document.querySelector("#go");
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function tok(n) { return n == null ? "n/a" : String(n); }
+
+function render(job) {
+  out.replaceChildren();
+  const report = job.report;
+  if (!report) return;
+  const cards = el("div", null, "cards");
+  const items = [
+    ["Quality files", report.files_scanned.quality],
+    ["Vuln files", report.files_scanned.vulnerability],
+    ["Quality ms", report.timing_ms.quality_agent],
+    ["Vuln ms", report.timing_ms.vulnerability_agent],
+    ["Token source", report.token_totals.usage_source],
+    ["Prompt tokens", tok(report.token_totals.prompt_tokens)],
+    ["Completion tokens", tok(report.token_totals.completion_tokens)]
+  ];
+  for (const [k, v] of items) {
+    const card = el("div", null, "card");
+    card.append(el("span", k), el("b", String(v)));
+    cards.append(card);
+  }
+  out.append(cards);
+  const links = el("p");
+  const md = el("a", "Markdown");
+  md.href = "/jobs/" + job.job_id + "/report.md";
+  const html = el("a", "HTML");
+  html.href = "/jobs/" + job.job_id + "/report.html";
+  links.append(md, document.createTextNode(" · "), html);
+  out.append(links);
+
+  if (report.model_calls && report.model_calls.length) {
+    out.append(el("h2", "Model calls"));
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const name of ["Agent", "Model", "Source", "Prompt", "Completion", "Total", "ms"]) {
+      head.append(el("th", name));
+    }
+    table.append(head);
+    for (const call of report.model_calls) {
+      const row = document.createElement("tr");
+      for (const value of [call.agent, call.model, call.usage_source + (call.mock ? " · mock" : ""), tok(call.prompt_tokens), tok(call.completion_tokens), tok(call.total_tokens), call.latency_ms]) {
+        row.append(el("td", String(value)));
+      }
+      table.append(row);
+    }
+    out.append(table);
+  }
+
+  out.append(el("h2", "Findings"));
+  const findings = report.findings || [];
+  if (!findings.length) out.append(el("p", "No findings."));
+  for (const f of findings) {
+    const box = el("article", null, "finding");
+    const where = [f.file, f.line ? ":" + f.line : ""].join("");
+    box.append(el("div", [f.severity, f.agent, f.rule, f.verdict].filter(Boolean).join(" · "), "sev " + (f.severity || "")));
+    if (where) box.append(el("div", where));
+    box.append(el("p", f.message || ""));
+    if (f.fix) box.append(el("p", "Fix: " + f.fix));
+    if (f.snippet) box.append(el("pre", f.snippet));
+    out.append(box);
+  }
+  if (report.errors && report.errors.length) {
+    out.append(el("h2", "Errors"));
+    for (const err of report.errors) out.append(el("p", err, "err"));
+  }
+}
+
+async function poll(id) {
+  for (;;) {
+    const res = await fetch("/jobs/" + id);
+    const job = await res.json();
+    statusEl.textContent = job.status + " · " + id;
+    if (job.status === "completed" || job.status === "failed") {
+      render(job);
+      button.disabled = false;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+document.querySelector("#scan").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  out.replaceChildren();
+  button.disabled = true;
+  statusEl.textContent = "starting";
+  const body = new FormData();
+  const file = document.querySelector("#file").files[0];
+  const repo = document.querySelector("#repo").value.trim();
+  if (file) body.append("archive", file);
+  else if (repo) body.append("repo_url", repo);
+  else {
+    statusEl.textContent = "Paste a URL or choose a zip.";
+    button.disabled = false;
+    return;
+  }
+  const res = await fetch("/scan", { method: "POST", body });
+  const payload = await res.json();
+  if (!res.ok) {
+    statusEl.textContent = payload.error || ("HTTP " + res.status);
+    button.disabled = false;
+    return;
+  }
+  poll(payload.job_id).catch((err) => {
+    statusEl.textContent = String(err);
+    button.disabled = false;
+  });
+});
+</script>
+</body>
+</html>

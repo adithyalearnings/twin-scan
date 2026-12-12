@@ -1,0 +1,18 @@
+# Runs on GitHub. Origin may not execute this workflow; it is here so a
+# GitHub mirror can test the mock path without an API key.
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  mock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+      - uses: dtolnay/rust-toolchain@1.83.0
+      - run: bash scripts/e2e-mock.sh

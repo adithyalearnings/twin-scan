@@ -1,0 +1,10 @@
+/bin/
+/rust/vulnscan/target/
+*.exe
+.DS_Store
+/tmp/
+*.log
+.env
+.env.*
+!examples/**/.env
+!examples/**/secrets.env
