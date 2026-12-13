@@ -3,6 +3,7 @@
 bin
 rust/vulnscan/target
 examples
-scripts
+scripts/*
+!scripts/start.sh
 **/*_test.go
 *.md
