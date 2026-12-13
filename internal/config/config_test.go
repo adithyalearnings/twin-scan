@@ -18,11 +18,14 @@ func TestLoadDefaultsAndBaseURLForms(t *testing.T) {
 	if cfg.VulnModel != "deepseek-ai/DeepSeek-V4-Pro" {
 		t.Fatalf("vuln %s", cfg.VulnModel)
 	}
-	if cfg.MaxTokens != 4096 {
+	if cfg.MaxTokens != 1024 {
 		t.Fatalf("max tokens %d", cfg.MaxTokens)
 	}
-	if cfg.ModelTimeout.Seconds() != 45 {
+	if cfg.ModelTimeout.Seconds() != 90 {
 		t.Fatalf("timeout %s", cfg.ModelTimeout)
+	}
+	if cfg.BatchBytes != 24*1024 || cfg.MaxBatches != 6 || cfg.RustTimeout.Seconds() != 300 {
+		t.Fatalf("batch %d %d vuln %s", cfg.BatchBytes, cfg.MaxBatches, cfg.RustTimeout)
 	}
 
 	t.Setenv("GMI_MAAS_BASE_URL", "https://api.gmi-serving.com/v1/")

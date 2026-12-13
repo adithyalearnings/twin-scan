@@ -40,7 +40,7 @@ Calls go to `POST https://api.gmi-serving.com/v1/chat/completions` with `Authori
 
 `GMI_MAAS_BASE_URL` overrides the API root. The default is `https://api.gmi-serving.com/v1`. Agentbox injected `https://api.gmi-serving.com` with no `/v1` in the sandbox. Both clients trim a trailing slash and append `/v1` when the root does not already end in `/v1`, then call `/chat/completions`. A model error includes that path and no API key. If the body is not JSON, the error includes the HTTP status and the first 200 characters, with the key and bearer tokens removed.
 
-Quality and triage both send `max_tokens` 4096 (`SCANNER_MAX_TOKENS`). `reasoning_content` is not treated as the answer. Empty `content` with `finish_reason` `length` is stored as an error, and the `usage` numbers are still copied from the response. Each call stops at `SCANNER_MODEL_TIMEOUT` (45 seconds).
+Quality sends source in batches of `SCANNER_BATCH_BYTES` (24 KiB), at most `SCANNER_MAX_BATCHES` (6). Triage batches findings the same way, at most 8 per call. Each call uses `max_tokens` 1024 (`SCANNER_MAX_TOKENS`) and asks for a stream so the gateway sees bytes while a reasoning model thinks. `reasoning_content` is not the answer. Empty `content` with `finish_reason` `length` is an error. Token counts are copied from `usage` when a chunk or body includes them, and left null with `usage_source` `absent` when it does not. Each call stops at `SCANNER_MODEL_TIMEOUT` (90 seconds), under the gateway cutoff described below. The vulnerability agent has its own budget, `SCANNER_VULN_TIMEOUT` (300 seconds). If that budget runs out, heuristic findings stay in the report with verdict `untriaged`.
 
 ## Limits
 
@@ -52,10 +52,12 @@ Public `https` URLs only. Hosts that are loopback, private, link-local, or carri
 | File count | 1500 | `SCANNER_MAX_FILES` |
 | Single file | 512 KiB | `SCANNER_MAX_FILE_BYTES` |
 | Clone | 45 s | `SCANNER_FETCH_TIMEOUT` |
-| One model call | 45 s | `SCANNER_MODEL_TIMEOUT` |
-| Model max tokens | 4096 | `SCANNER_MAX_TOKENS` |
-| Rust process | 150 s | `SCANNER_RUST_TIMEOUT` |
-| Whole job | 180 s | `SCANNER_JOB_TIMEOUT` |
+| One model call | 90 s | `SCANNER_MODEL_TIMEOUT` |
+| Model max tokens | 1024 | `SCANNER_MAX_TOKENS` |
+| Source per request | 24 KiB | `SCANNER_BATCH_BYTES` |
+| Model batches | 6 | `SCANNER_MAX_BATCHES` |
+| Vulnerability agent | 300 s | `SCANNER_VULN_TIMEOUT` |
+| Whole job | 600 s | `SCANNER_JOB_TIMEOUT` |
 
 `SCANNER_MOCK=1` (also `true`, `yes`, or `on`) runs the scan without a key.
 
@@ -82,8 +84,8 @@ That script runs the unit tests, starts the server in mock mode, scans the examp
 The image tag below is a version, not `latest`. This environment did not have a Docker daemon, so the Dockerfile has not been built here.
 
 ```bash
-docker build --platform linux/amd64 -t twin-scan:0.1.1 .
-docker run --rm -p 8080:8080 -e SCANNER_MOCK=1 twin-scan:0.1.1
+docker build --platform linux/amd64 -t twin-scan:0.1.2 .
+docker run --rm -p 8080:8080 -e SCANNER_MOCK=1 twin-scan:0.1.2
 ```
 
 With a key already in the environment (the value is not written into the command):
@@ -93,7 +95,7 @@ docker run --rm -p 8080:8080 \
   -e GMI_MAAS_API_KEY \
   -e QUALITY_MODEL='Qwen/Qwen3.8-Max' \
   -e VULN_MODEL='deepseek-ai/DeepSeek-V4-Pro' \
-  twin-scan:0.1.1
+  twin-scan:0.1.2
 ```
 
 `GET /health` returns `{"status":"ok"}`. `POST /scan` returns `202` and a `job_id`. `GET /jobs/{id}` returns status and, when finished, the report. `GET /jobs/{id}/report.md` and `GET /jobs/{id}/report.html` are the readable views.
@@ -124,11 +126,11 @@ Go tests cover the quality rules, URL checks, zip limits, token parsing, and the
 The workflow in `.github/workflows/publish-image.yml` builds `linux/amd64` and pushes to GHCR when a `vX.Y.Z` tag is pushed to GitHub. It does not push `:latest`. Origin may not run the workflow; the file is there for the GitHub repository.
 
 ```bash
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
-The image is `ghcr.io/adithyalearnings/twin-scan:v0.1.1`. The workflow does not push `:latest`. The package published from this public repository is public. A private package needs Requires sign-in on the template.
+The image is `ghcr.io/adithyalearnings/twin-scan:v0.1.2`. The workflow does not push `:latest`. The package published from this public repository is public. A private package needs Requires sign-in on the template.
 
 ## Register, launch, and list on GMI
 
@@ -136,15 +138,16 @@ Publishing is three separate console steps. Registering is free and private. A s
 
 1. Console → Agentbox → Register Template. Choose Host on GMI.
 2. Project name: `twin-scan`. This name stays internal.
-3. Image URL: `ghcr.io/adithyalearnings/twin-scan:v0.1.1`. Leave Requires sign-in off. The package is public.
+3. Image URL: `ghcr.io/adithyalearnings/twin-scan:v0.1.2`. Leave Requires sign-in off. The package is public.
 4. Pick a data center and Sandbox SMALL. You can change the size at launch.
-5. Start Command: `/usr/local/bin/twin-scan`. The image sets both `ENTRYPOINT` and `CMD` to that absolute path. The register page says this field is optional when the image already declares `CMD` or `ENTRYPOINT`, and the example Dockerfiles use `CMD` only. A sandbox of `v0.1.0` did not run `ENTRYPOINT`: PID 1 was `/sbin/init` plus envd, and nothing listened on 8080 until that binary was started by hand. Put the command in the field.
+5. Start Command: `/usr/local/bin/start.sh`. The image `CMD` is that script and there is no `ENTRYPOINT`, matching the sample Dockerfiles. If the sandbox still does not listen on 8080, change the field to `sh -c '/usr/local/bin/start.sh'`. Do not leave an older value of `/usr/local/bin/twin-scan` in the field: a saved Start Command overrides `CMD`. The script is idempotent. When it is not PID 1 it backgrounds the server, writes `/tmp/twin-scan.log`, and waits for `GET /health`.
 6. Public access: protocol HTTPS/2, external port 443, internal port 8080.
 7. Leave the locked `GMI_MAAS_API_KEY` row as auto-generated. Do not set `GMI_MODELS` as a model id. Add optional TEXT variables only if you want to override the defaults:
    - `QUALITY_MODEL` = `Qwen/Qwen3.8-Max`
    - `VULN_MODEL` = `deepseek-ai/DeepSeek-V4-Pro`
-   - `SCANNER_MAX_TOKENS` = `4096`
-   - `SCANNER_MODEL_TIMEOUT` = `45`
+   - `SCANNER_MAX_TOKENS` = `1024`
+   - `SCANNER_MODEL_TIMEOUT` = `90`
+   - `SCANNER_VULN_TIMEOUT` = `300`
    Do not set `SCANNER_MOCK` on the template you list.
 8. Register. Wait until the template is ready to launch. Confirm the tag is pushed, sign-in matches the registry, and the internal port is 8080.
 9. Open the template and choose + Sandbox. Set Auto-delete after to longer than a scan (30 minutes is enough for a trial). Leave Add Model on so the sandbox receives `GMI_MAAS_API_KEY`. Launch it.
@@ -174,9 +177,10 @@ Checked against the live docs on 12 Dec 2026:
 
 Not confirmed:
 
-- Whether Agentbox's init executes image `CMD`, image `ENTRYPOINT`, or only the template Start Command. The docs say `CMD` and `ENTRYPOINT` run and that the field is optional. They do not mention envd. The `v0.1.0` sandbox did not run `ENTRYPOINT`. `v0.1.1` sets both to `/usr/local/bin/twin-scan` and the register steps above put that same path in Start Command. This was not launched in a new sandbox from here.
+- Whether Agentbox runs image `CMD`, image `ENTRYPOINT`, or only the template Start Command, and whether that field is exec'd or passed to a shell. The register page says whatever `CMD` or `ENTRYPOINT` the image declares is what runs, and that Start Command is optional when one of those is set. The sample Dockerfile and the Wickwood, travel-planner, and Hermes images set `CMD` only. None of the docs mention `/sbin/init` or envd. `v0.1.0` did not run `ENTRYPOINT`. `v0.1.1` set both, and a template Start Command of `/usr/local/bin/twin-scan` still left nothing on 8080 until the binary was started by hand as user `scanner`. `v0.1.2` drops `ENTRYPOINT`, sets `CMD` to `/usr/local/bin/start.sh`, and that script backgrounds the server when it is not PID 1. This image has not been launched in a new sandbox from here. If it still does not listen, the next thing to try is Start Command `sh -c '/usr/local/bin/start.sh'`, then read `/tmp/twin-scan.log`.
+- The Cloudflare gateway in front of `api.gmi-serving.com`. A quality call on 2026-12-13 returned `http 524` after about 125 seconds (`latency_ms` 125223) with a non-JSON body `error code: 524`. A small `Qwen/Qwen3.8-Max` call with `max_tokens` 1024 in the same sandbox returned HTTP 200 in 5.97 seconds, with `content` and `reasoning_content`. The 524 is treated as the gateway cutting off a request that stayed idle, not as a bad key or model. Calls are now streamed and capped at 90 seconds. Whether GMI's stream always emits tokens before that cutoff is not confirmed.
 - The health-check path. The register page says the process must answer health checks and does not name the URL. `GET /health` and `GET /` both return 200. The example agents use `/health`.
-- Whether `Qwen/Qwen3.8-Max` returns `reasoning_content`. It is handled the same way as DeepSeek: only `content` is the answer, and empty `content` with `finish_reason` `length` is an error. No quality call was made from this environment.
+- Whether every streamed chunk includes `usage`. A missing usage object stays `usage_source` `absent`. Counts are not estimated.
 - Whether every chat response includes `usage`. Missing fields stay `null` with `usage_source` `absent`. Aliases `input_tokens` and `output_tokens` are accepted. A total is not computed when the API omits it.
 - Per-token prices. The pricing doc points at the console.
 - How long listing review takes, beyond "auto-approved if it passes".

@@ -192,6 +192,7 @@ func (s *Server) extractUpload(file io.Reader) (string, error) {
 }
 
 func (s *Server) runClone(id, repoURL string) {
+	s.jobs.SetStatus(id, "queued")
 	s.sem <- struct{}{}
 	defer s.finishSlot()
 	s.jobs.SetRunning(id)
@@ -228,6 +229,7 @@ func (s *Server) runClone(id, repoURL string) {
 }
 
 func (s *Server) runDir(id, dir string, source report.Source) {
+	s.jobs.SetStatus(id, "queued")
 	s.sem <- struct{}{}
 	defer s.finishSlot()
 	defer os.RemoveAll(dir)

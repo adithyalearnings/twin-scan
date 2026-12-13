@@ -1,5 +1,5 @@
 # Builds linux/amd64 and pushes a versioned tag to GHCR.
-# Trigger: git tag v0.1.1 (or any vX.Y.Z). The image tag is the git tag.
+# Trigger: git tag v0.1.2 (or any vX.Y.Z). The image tag is the git tag.
 # This does not push :latest. Origin may not run the workflow.
 name: publish image
 

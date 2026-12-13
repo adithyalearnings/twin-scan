@@ -56,22 +56,30 @@ func Run(ctx context.Context, cfg config.Config, in Input) report.Report {
 		defer wg.Done()
 		start := time.Now()
 		qRes, qErr = quality.ScanTree(in.Root, cfg.MaxFiles, cfg.MaxFileBytes)
-		qFound, qCalls = reviewQuality(ctx, cfg, qRes)
+		qFound, qCalls = reviewQuality(ctx, cfg, in.Root)
 		qDur = time.Since(start)
 	}()
 	go func() {
 		defer wg.Done()
 		start := time.Now()
-		timeout := cfg.RustTimeout
+		budget := cfg.RustTimeout
+		killAfter := budget + 20*time.Second
 		if deadline, ok := ctx.Deadline(); ok {
-			if remain := time.Until(deadline); remain < timeout {
-				timeout = remain
+			if remain := time.Until(deadline); remain < killAfter {
+				killAfter = remain
 			}
 		}
-		if timeout < time.Second {
-			timeout = time.Second
+		if killAfter < time.Second {
+			killAfter = time.Second
 		}
-		rctx, cancel := context.WithTimeout(ctx, timeout)
+		rustBudget := budget
+		if rustBudget+15*time.Second > killAfter && killAfter > 15*time.Second {
+			rustBudget = killAfter - 15*time.Second
+		}
+		if rustBudget < time.Second {
+			rustBudget = killAfter
+		}
+		rctx, cancel := context.WithTimeout(ctx, killAfter)
 		defer cancel()
 		vResp, vErr = bridge.Run(rctx, cfg.RustBin, bridge.Request{
 			Root:         in.Root,
@@ -79,6 +87,8 @@ func Run(ctx context.Context, cfg config.Config, in Input) report.Report {
 			Model:        cfg.VulnModel,
 			BaseURL:      cfg.BaseURL,
 			TimeoutSecs:  int(cfg.ModelTimeout.Seconds()),
+			BudgetSecs:   int(rustBudget.Seconds()),
+			BatchBytes:   cfg.BatchBytes,
 			MaxTokens:    cfg.MaxTokens,
 			MaxFiles:     cfg.MaxFiles,
 			MaxFileBytes: cfg.MaxFileBytes,
@@ -112,7 +122,8 @@ func Run(ctx context.Context, cfg config.Config, in Input) report.Report {
 	if vErr != nil {
 		rep.Errors = append(rep.Errors, "vulnerability agent: "+vErr.Error())
 		rep.Partial = true
-	} else {
+	}
+	if vErr == nil || vResp.FilesScanned > 0 || len(vResp.Findings) > 0 || len(vResp.ModelCalls) > 0 {
 		rep.FilesScanned.Vulnerability = vResp.FilesScanned
 		rep.FilesSkipped.Vulnerability = vResp.FilesSkipped
 		if vResp.Error != nil && *vResp.Error != "" {
@@ -152,7 +163,7 @@ func Run(ctx context.Context, cfg config.Config, in Input) report.Report {
 	return rep
 }
 
-func reviewQuality(ctx context.Context, cfg config.Config, res quality.Result) ([]report.Finding, []report.ModelCall) {
+func reviewQuality(ctx context.Context, cfg config.Config, root string) ([]report.Finding, []report.ModelCall) {
 	call := report.ModelCall{
 		Agent:       "quality",
 		Model:       cfg.QualityModel,
@@ -164,20 +175,49 @@ func reviewQuality(ctx context.Context, cfg config.Config, res quality.Result) (
 		call.LatencyMS = 0
 		return nil, []report.ModelCall{call}
 	}
-	client := model.Client{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Timeout: cfg.ModelTimeout}
-	mctx, cancel := context.WithTimeout(ctx, cfg.ModelTimeout)
-	defer cancel()
-	content, got := client.Chat(mctx, cfg.QualityModel, qualitySystem, qualityPrompt(res), cfg.MaxTokens)
-	got.Agent = "quality"
-	if got.Error != "" && content == "" {
-		return nil, []report.ModelCall{got}
+	batches := quality.SourceBatches(root, cfg.BatchBytes, cfg.MaxBatches, cfg.MaxFiles, cfg.MaxFileBytes)
+	if len(batches) == 0 {
+		call.Error = "no source text to review"
+		return nil, []report.ModelCall{call}
 	}
-	raw := model.ExtractJSON(content)
-	if raw == "" {
-		if got.Error == "" {
+	client := model.Client{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, Timeout: cfg.ModelTimeout}
+	var out []report.Finding
+	var calls []report.ModelCall
+	for _, batch := range batches {
+		if ctx.Err() != nil {
+			stopped := report.ModelCall{Agent: "quality", Model: cfg.QualityModel, UsageSource: "absent", Error: "quality review stopped: " + ctx.Err().Error()}
+			calls = append(calls, stopped)
+			break
+		}
+		mctx, cancel := context.WithTimeout(ctx, cfg.ModelTimeout)
+		content, got := client.Chat(mctx, cfg.QualityModel, qualitySystem, batch, cfg.MaxTokens)
+		cancel()
+		got.Agent = "quality"
+		if got.Error == "" && content != "" {
+			parsed, err := parseQualityJSON(content)
+			if err != nil {
+				got.Error = "model reply was not the expected JSON"
+			} else {
+				out = append(out, parsed...)
+			}
+		} else if got.Error == "" && strings.TrimSpace(content) == "" {
 			got.Error = "model reply was not JSON"
 		}
-		return nil, []report.ModelCall{got}
+		calls = append(calls, got)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	if len(out) > 20 {
+		out = out[:20]
+	}
+	return out, calls
+}
+
+func parseQualityJSON(content string) ([]report.Finding, error) {
+	raw := model.ExtractJSON(content)
+	if raw == "" {
+		return nil, fmt.Errorf("not json")
 	}
 	var parsed struct {
 		Findings []struct {
@@ -190,10 +230,7 @@ func reviewQuality(ctx context.Context, cfg config.Config, res quality.Result) (
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		if got.Error == "" {
-			got.Error = "model reply was not the expected JSON"
-		}
-		return nil, []report.ModelCall{got}
+		return nil, err
 	}
 	var out []report.Finding
 	for _, f := range parsed.Findings {
@@ -223,37 +260,10 @@ func reviewQuality(ctx context.Context, cfg config.Config, res quality.Result) (
 			Message:  msg,
 			Fix:      strings.TrimSpace(f.Suggestion),
 		})
-		if len(out) == 20 {
-			break
-		}
 	}
-	return out, []report.ModelCall{got}
+	return out, nil
 }
 
 const qualitySystem = "You review code quality. Return only JSON of the form " +
 	`{"findings":[{"file":"","line":1,"severity":"info|low|medium|high","title":"","detail":"","suggestion":""}]}. ` +
-	"Mention only issues you can support from the excerpts. Do not invent files."
-
-func qualityPrompt(res quality.Result) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Files scanned: %d. Heuristic findings: %d.\n", res.FilesScanned, len(res.Findings))
-	limit := len(res.Findings)
-	if limit > 25 {
-		limit = 25
-	}
-	for _, f := range res.Findings[:limit] {
-		fmt.Fprintf(&b, "- %s %s:%d %s\n  %s\n", f.Rule, f.File, f.Line, f.Message, clip(f.Snippet, 180))
-	}
-	if b.Len() > 8000 {
-		return b.String()[:8000]
-	}
-	return b.String()
-}
-
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
+	"Mention only issues you can support from the excerpts. Do not invent files. Keep the answer short."

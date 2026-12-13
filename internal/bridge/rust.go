@@ -21,6 +21,8 @@ type Request struct {
 	Model        string `json:"model"`
 	BaseURL      string `json:"base_url"`
 	TimeoutSecs  int    `json:"timeout_secs"`
+	BudgetSecs   int    `json:"budget_secs"`
+	BatchBytes   int    `json:"batch_bytes"`
 	MaxTokens    int    `json:"max_tokens"`
 	MaxFiles     int    `json:"max_files"`
 	MaxFileBytes int64  `json:"max_file_bytes"`
@@ -62,10 +64,10 @@ func Run(ctx context.Context, bin string, req Request) (Response, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
-	if ctx.Err() != nil {
+	out := bytes.TrimSpace(stdout.Bytes())
+	if ctx.Err() != nil && len(out) == 0 {
 		return Response{}, fmt.Errorf("vulnerability agent timed out")
 	}
-	out := bytes.TrimSpace(stdout.Bytes())
 	if len(out) == 0 {
 		msg := clip(stderr.String())
 		if runErr != nil {

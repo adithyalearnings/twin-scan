@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -113,7 +114,7 @@ func TestChatRequestsV1ForBothBaseForms(t *testing.T) {
 		if sawPath != "/v1/chat/completions" {
 			t.Fatalf("base %s path %s", base, sawPath)
 		}
-		if sawMax != 4096 {
+		if sawMax != 1024 {
 			t.Fatalf("max_tokens %d", sawMax)
 		}
 		if content != "ok" || strings.Contains(content, "do not use") || call.Error != "" {
@@ -166,6 +167,68 @@ func TestNonJSONIncludesStatusSnippetAndScrubsKey(t *testing.T) {
 	}
 	if !strings.Contains(call.Error, "path=/v1/chat/completions") || !strings.Contains(call.Error, "Bearer [redacted]") {
 		t.Fatalf("error %q", call.Error)
+	}
+}
+
+func TestParseSSEKeepsContentDropsReasoningAndCopiesUsage(t *testing.T) {
+	body := "" +
+		"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think about it\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n" +
+		"data: [DONE]\n"
+	content, usage, finish, apiErr, ok := ParseSSE(body)
+	if !ok || apiErr != "" {
+		t.Fatalf("ok %v err %s", ok, apiErr)
+	}
+	if content != `{"findings":[]}` || strings.Contains(content, "think") {
+		t.Fatalf("content %q", content)
+	}
+	if finish != "stop" || usage.Source != "api" || *usage.Prompt != 11 || *usage.Completion != 4 || *usage.Total != 15 {
+		t.Fatalf("finish %s usage %+v", finish, usage)
+	}
+	_, absent, _, _, ok := ParseSSE("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n")
+	if !ok || absent.Source != "absent" || absent.Prompt != nil {
+		t.Fatalf("missing usage %+v", absent)
+	}
+}
+
+func TestChatReadsSSEAndFallsBackWhenStreamIsRejected(t *testing.T) {
+	stream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(body, []byte(`"stream":true`)) {
+			t.Errorf("expected a stream request, body %s", body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret reasoning\"}}]}\n\n"+
+			"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n"+
+			"data: [DONE]\n")
+	}))
+	defer stream.Close()
+	content, call := (Client{BaseURL: stream.URL, APIKey: "k", HTTP: stream.Client()}).Chat(context.Background(), "Qwen/Qwen3.8-Max", "s", "u", 1024)
+	if content != "ok" || strings.Contains(content, "secret") || call.Error != "" {
+		t.Fatalf("content %q call %+v", content, call)
+	}
+	if call.UsageSource != "api" || *call.PromptTokens != 2 || *call.TotalTokens != 3 {
+		t.Fatalf("usage %+v", call)
+	}
+
+	var sawStream bool
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(`"stream":true`)) {
+			sawStream = true
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"error":{"message":"stream unsupported"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"plain"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}}`)
+	}))
+	defer fallback.Close()
+	content, call = (Client{BaseURL: fallback.URL, APIKey: "k", HTTP: fallback.Client()}).Chat(context.Background(), "m", "s", "u", 128)
+	if !sawStream || content != "plain" || call.Error != "" || *call.PromptTokens != 8 {
+		t.Fatalf("fallback content %q call %+v stream %v", content, call, sawStream)
 	}
 }
 

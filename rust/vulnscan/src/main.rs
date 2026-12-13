@@ -24,10 +24,20 @@ struct Request {
     max_file_bytes: u64,
     #[serde(default = "default_max_tokens")]
     max_tokens: u32,
+    #[serde(default = "default_budget")]
+    budget_secs: u64,
+    #[serde(default = "default_batch_bytes")]
+    batch_bytes: usize,
 }
 
 fn default_max_tokens() -> u32 {
-    4096
+    1024
+}
+fn default_budget() -> u64 {
+    300
+}
+fn default_batch_bytes() -> usize {
+    24 * 1024
 }
 
 fn default_timeout() -> u64 {
@@ -76,13 +86,25 @@ fn main() {
         api_key: std::env::var("GMI_MAAS_API_KEY").unwrap_or_default(),
         timeout: Duration::from_secs(req.timeout_secs.max(1)),
         max_tokens: if req.max_tokens == 0 {
-            4096
+            1024
         } else {
             req.max_tokens
         },
+        batch_bytes: if req.batch_bytes == 0 {
+            24 * 1024
+        } else {
+            req.batch_bytes
+        },
+        deadline: Some(started + Duration::from_secs(req.budget_secs.max(1))),
     };
-    let calls = triage(&mut output.findings, &cfg);
+    let (calls, note) = triage(&mut output.findings, &cfg);
     output.model_calls = calls;
+    if let Some(note) = note {
+        output.error = Some(match output.error {
+            Some(existing) => format!("{existing}; {note}"),
+            None => note,
+        });
+    }
     output.wall_clock_ms = started.elapsed().as_millis() as u64;
 
     let stdout = io::stdout();

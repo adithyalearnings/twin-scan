@@ -54,22 +54,9 @@ pub fn complete(
     let started = Instant::now();
     let url = chat_url(base_url);
     let path = chat_path(base_url);
-    let max_tokens = if max_tokens == 0 { 4096 } else { max_tokens };
-    let payload = serde_json::json!({
-        "model": model,
-        "temperature": 0,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user}
-        ]
-    });
-    let body = payload.to_string();
-    let (status, response_body, transport_error) = match post_json(&url, api_key, &body, timeout) {
-        Ok(pair) => (pair.0, pair.1, String::new()),
-        Err(err) => (None, String::new(), scrub_key(&err, api_key)),
-    };
-    let parsed = parse_chat_body(&response_body);
+    let max_tokens = if max_tokens == 0 { 1024 } else { max_tokens };
+    let (status, response_body, transport_error, parsed) =
+        request_chat(&url, api_key, model, system, user, timeout, max_tokens);
     let mut error = transport_error;
     if error.is_empty() {
         if parsed.not_json {
@@ -79,7 +66,7 @@ pub fn complete(
         } else if status.is_some_and(|code| code >= 400) {
             error = format!("http {}", status.unwrap_or(0));
         } else if parsed.content.is_empty() && parsed.finish_reason == "length" {
-            error = "model returned empty content with finish_reason length; the token budget was used before an answer. reasoning_content is ignored. Raise SCANNER_MAX_TOKENS (default 4096).".to_string();
+            error = "model returned empty content with finish_reason length; the token budget was used before an answer. reasoning_content is ignored. Raise SCANNER_MAX_TOKENS (default 1024).".to_string();
         }
     }
     if !error.is_empty() {
@@ -121,6 +108,152 @@ pub fn chat_url(base_url: &str) -> String {
 
 pub fn chat_path(base_url: &str) -> String {
     request_path(&chat_url(base_url))
+}
+
+fn request_chat(
+    url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    timeout: Duration,
+    max_tokens: u32,
+) -> (Option<u16>, String, String, ParsedBody) {
+    let (status, body, transport) =
+        post_payload(url, api_key, model, system, user, timeout, max_tokens, true);
+    if transport.is_empty() {
+        if looks_like_sse(&body) {
+            let parsed = parse_sse(&body);
+            return (status, body, String::new(), parsed);
+        }
+        let parsed = parse_chat_body(&body);
+        let terminal = status.is_some_and(|code| code == 524 || code >= 500);
+        if !parsed.not_json && status.is_none_or(|code| code < 400) {
+            return (status, body, String::new(), parsed);
+        }
+        if terminal {
+            return (status, body, String::new(), parsed);
+        }
+    } else if transport.contains("timed out")
+        || transport.contains("Operation timed out")
+        || transport.contains("Timeout")
+    {
+        return (status, body, transport, empty_parsed());
+    }
+    let (status, body, transport) = post_payload(
+        url, api_key, model, system, user, timeout, max_tokens, false,
+    );
+    if !transport.is_empty() {
+        return (status, body, transport, empty_parsed());
+    }
+    if looks_like_sse(&body) {
+        let parsed = parse_sse(&body);
+        return (status, body, String::new(), parsed);
+    }
+    let parsed = parse_chat_body(&body);
+    (status, body, String::new(), parsed)
+}
+
+fn post_payload(
+    url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    timeout: Duration,
+    max_tokens: u32,
+    stream: bool,
+) -> (Option<u16>, String, String) {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ]
+    });
+    if stream {
+        payload["stream"] = serde_json::json!(true);
+        payload["stream_options"] = serde_json::json!({"include_usage": true});
+    }
+    match post_json(url, api_key, &payload.to_string(), timeout) {
+        Ok(pair) => (pair.0, pair.1, String::new()),
+        Err(err) => (None, String::new(), scrub_key(&err, api_key)),
+    }
+}
+
+fn looks_like_sse(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    trimmed.starts_with("data:") || body.contains("\ndata:")
+}
+
+fn empty_parsed() -> ParsedBody {
+    ParsedBody {
+        content: String::new(),
+        usage: absent(),
+        api_error: None,
+        finish_reason: String::new(),
+        not_json: true,
+    }
+}
+
+fn parse_sse(body: &str) -> ParsedBody {
+    let mut content = String::new();
+    let mut finish = String::new();
+    let mut api_error = None;
+    let mut usage = absent();
+    let mut saw = false;
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            saw = true;
+            break;
+        }
+        let value: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        saw = true;
+        if let Some(message) = value.pointer("/error/message").and_then(|m| m.as_str()) {
+            api_error = Some(message.to_string());
+        }
+        if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
+            for choice in choices {
+                if let Some(text) = choice.pointer("/delta/content").and_then(|c| c.as_str()) {
+                    content.push_str(text);
+                }
+                if let Some(reason) = choice.get("finish_reason").and_then(|c| c.as_str()) {
+                    if !reason.is_empty() {
+                        finish = reason.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(obj) = value.get("usage") {
+            let parsed = usage_from_object(obj);
+            if parsed.source == "api" {
+                usage = parsed;
+            }
+        }
+    }
+    if !saw {
+        return empty_parsed();
+    }
+    ParsedBody {
+        content,
+        usage,
+        api_error,
+        finish_reason: finish,
+        not_json: false,
+    }
 }
 
 fn request_path(url: &str) -> String {
@@ -315,7 +448,11 @@ pub fn post_json(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
     }
-    let output = Command::new("curl").arg("--config").arg(&cfg_path).output();
+    let output = Command::new("curl")
+        .arg("-N")
+        .arg("--config")
+        .arg(&cfg_path)
+        .output();
     let output = match output {
         Ok(output) => output,
         Err(err) => {
@@ -472,6 +609,30 @@ mod tests {
             completion.call.error
         );
         assert!(!completion.call.mock);
+    }
+
+    #[test]
+    fn sse_accumulates_content_ignores_reasoning_and_copies_usage() {
+        let body = "\
+data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret reasoning\"}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"a\\\":1}\"}}]}\n\n\
+data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n\
+data: [DONE]\n";
+        let parsed = parse_sse(body);
+        assert!(!parsed.not_json);
+        assert_eq!(parsed.content, "{\"a\":1}");
+        assert!(!parsed.content.contains("secret"));
+        assert_eq!(parsed.finish_reason, "stop");
+        assert_eq!(parsed.usage.source, "api");
+        assert_eq!(parsed.usage.prompt_tokens, Some(11));
+        assert_eq!(parsed.usage.completion_tokens, Some(4));
+        assert_eq!(parsed.usage.total_tokens, Some(15));
+
+        let missing =
+            parse_sse("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n");
+        assert_eq!(missing.usage.source, "absent");
+        assert_eq!(missing.usage.prompt_tokens, None);
+        assert_eq!(missing.content, "hi");
     }
 
     #[test]

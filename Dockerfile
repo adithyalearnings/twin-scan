@@ -4,7 +4,7 @@
 #   rust:1.83.0-alpine
 #   alpine:3.21.3
 # Build with a versioned tag, not latest:
-#   docker build --platform linux/amd64 -t twin-scan:0.1.1 .
+#   docker build --platform linux/amd64 -t twin-scan:0.1.2 .
 
 FROM --platform=linux/amd64 golang:1.22.12-alpine AS go-build
 WORKDIR /src
@@ -27,6 +27,8 @@ RUN apk add --no-cache ca-certificates git curl \
     && adduser -S -G scanner -h /tmp scanner
 COPY --from=go-build /out/twin-scan /usr/local/bin/twin-scan
 COPY --from=rust-build /src/target/release/vulnscan /usr/local/bin/vulnscan
+COPY scripts/start.sh /usr/local/bin/start.sh
+RUN chmod 755 /usr/local/bin/twin-scan /usr/local/bin/vulnscan /usr/local/bin/start.sh
 USER scanner
 ENV HOME=/tmp \
     GIT_TERMINAL_PROMPT=0 \
@@ -34,16 +36,17 @@ ENV HOME=/tmp \
     PORT=8080 \
     QUALITY_MODEL=Qwen/Qwen3.8-Max \
     VULN_MODEL=deepseek-ai/DeepSeek-V4-Pro \
-    SCANNER_MAX_TOKENS=4096 \
-    SCANNER_MODEL_TIMEOUT=45
+    SCANNER_MAX_TOKENS=1024 \
+    SCANNER_MODEL_TIMEOUT=90 \
+    SCANNER_VULN_TIMEOUT=300 \
+    SCANNER_BATCH_BYTES=24576 \
+    SCANNER_MAX_BATCHES=6
 EXPOSE 8080
-# Agentbox example images set CMD, and the register doc says either CMD or
-# ENTRYPOINT is what runs. A live sandbox did not execute ENTRYPOINT alone
-# (PID 1 stayed /sbin/init plus envd). Both are set to the same absolute
-# path so either field starts the server. The binary ignores extra args if
-# the runtime concatenates them. The template Start Command, if the form
-# has one, is the same path: /usr/local/bin/twin-scan
+# GMI's sample images set CMD and do not set ENTRYPOINT. v0.1.0 (ENTRYPOINT
+# only) and v0.1.1 (both, plus a template Start Command of the binary) left
+# nothing listening: PID 1 stayed /sbin/init plus envd. CMD is the start
+# script. It stays in the foreground when it is PID 1, and otherwise
+# backgrounds the server and waits for /health.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/health || exit 1
-ENTRYPOINT ["/usr/local/bin/twin-scan"]
-CMD ["/usr/local/bin/twin-scan"]
+CMD ["/usr/local/bin/start.sh"]

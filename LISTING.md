@@ -43,9 +43,10 @@ These are not listing copy. They are the register-template values for this image
 
 | Field | Value |
 | --- | --- |
-| Image URL | `ghcr.io/adithyalearnings/twin-scan:v0.1.1` |
+| Image URL | `ghcr.io/adithyalearnings/twin-scan:v0.1.2` |
 | Requires sign-in | Off. The package is public. |
-| Start Command | `/usr/local/bin/twin-scan` |
+| Start Command | `/usr/local/bin/start.sh` |
+| If 8080 stays closed | `sh -c '/usr/local/bin/start.sh'` |
 | Internal port | `8080` |
 | `QUALITY_MODEL` | `Qwen/Qwen3.8-Max` (optional; this is the image default) |
 | `VULN_MODEL` | `deepseek-ai/DeepSeek-V4-Pro` (optional; this is the image default) |

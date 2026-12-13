@@ -1,7 +1,7 @@
 //! Ask a GMI model to classify heuristic findings. Mock mode fills the same
 //! fields without an HTTP call and does not invent token counts.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -13,8 +13,10 @@ pub struct TriageConfig {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
-    pub timeout: std::time::Duration,
+    pub timeout: Duration,
     pub max_tokens: u32,
+    pub batch_bytes: usize,
+    pub deadline: Option<Instant>,
 }
 
 const SYSTEM: &str = "You triage static-analysis security findings. \
@@ -23,12 +25,30 @@ Use only the ids you were given. Do not add findings. verdict must be real, fals
 
 /// Classifies findings in batches. Heuristic rows stay in place; verdict,
 /// severity, and fix are updated when the model (or mock mode) returns them.
-pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
+pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> (Vec<ModelCall>, Option<String>) {
     if findings.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut calls = Vec::new();
-    for chunk in findings.chunks_mut(12) {
+    let mut note = None;
+    let mut index = 0;
+    while index < findings.len() {
+        if deadline_passed(cfg.deadline) {
+            mark_untriaged(&mut findings[index..]);
+            note = Some(untriaged_note());
+            break;
+        }
+        let call_timeout = match allowed_timeout(cfg) {
+            Some(timeout) => timeout,
+            None => {
+                mark_untriaged(&mut findings[index..]);
+                note = Some(untriaged_note());
+                break;
+            }
+        };
+        let count = batch_len(&findings[index..], cfg.batch_bytes).max(1);
+        let end = (index + count).min(findings.len());
+        let chunk = &mut findings[index..end];
         if cfg.mock {
             let started = Instant::now();
             for finding in chunk.iter_mut() {
@@ -38,6 +58,7 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
                 &cfg.model,
                 started.elapsed().as_millis() as u64,
             ));
+            index = end;
             continue;
         }
         if cfg.api_key.trim().is_empty() {
@@ -49,6 +70,9 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
                 model::chat_path(&cfg.base_url)
             );
             calls.push(call);
+            mark_untriaged(chunk);
+            index = end;
+            note = Some("GMI_MAAS_API_KEY is not set; findings were not triaged".to_string());
             continue;
         }
         let payload = chunk
@@ -60,8 +84,8 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
                     "file": f.file,
                     "line": f.line,
                     "heuristic_severity": f.heuristic_severity,
-                    "detail": f.detail,
-                    "snippet": f.snippet,
+                    "detail": clip(&f.detail, 240),
+                    "snippet": clip(&f.snippet, 240),
                 })
             })
             .collect::<Vec<_>>();
@@ -72,15 +96,99 @@ pub fn triage(findings: &mut [Finding], cfg: &TriageConfig) -> Vec<ModelCall> {
             &cfg.model,
             SYSTEM,
             &user,
-            cfg.timeout,
+            call_timeout,
             cfg.max_tokens,
         );
-        if completion.call.error.is_empty() {
+        let failed = !completion.call.error.is_empty();
+        let timed_out = completion.call.error.contains("timed out")
+            || completion.call.error.contains("http 524");
+        if !failed {
             apply_model_json(chunk, &completion.content);
+        } else {
+            mark_untriaged(chunk);
         }
         calls.push(completion.call);
+        index = end;
+        if timed_out {
+            if index < findings.len() {
+                mark_untriaged(&mut findings[index..]);
+            }
+            note = Some(untriaged_note());
+            break;
+        }
     }
-    calls
+    (calls, note)
+}
+
+fn untriaged_note() -> String {
+    "triage stopped before every finding was reviewed; unmarked findings have verdict untriaged"
+        .to_string()
+}
+
+fn deadline_passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn allowed_timeout(cfg: &TriageConfig) -> Option<Duration> {
+    let Some(deadline) = cfg.deadline else {
+        return Some(cfg.timeout);
+    };
+    let remain = deadline.saturating_duration_since(Instant::now());
+    let reserve = Duration::from_secs(3);
+    if remain <= reserve {
+        return None;
+    }
+    let allowed = remain - reserve;
+    if allowed < Duration::from_secs(1) {
+        return None;
+    }
+    Some(cfg.timeout.min(allowed))
+}
+
+fn batch_len(findings: &[Finding], batch_bytes: usize) -> usize {
+    let limit = if batch_bytes == 0 {
+        24 * 1024
+    } else {
+        batch_bytes
+    };
+    let mut used = 2usize;
+    let mut n = 0usize;
+    for finding in findings {
+        let extra = finding.snippet.len().min(240)
+            + finding.detail.len().min(240)
+            + finding.file.len()
+            + finding.rule.len()
+            + 80;
+        if n > 0 && used + extra > limit {
+            break;
+        }
+        used += extra;
+        n += 1;
+        if n == 8 {
+            break;
+        }
+    }
+    n
+}
+
+fn mark_untriaged(findings: &mut [Finding]) {
+    for finding in findings {
+        if finding.verdict.is_empty() || finding.verdict == "unreviewed" {
+            finding.verdict = "untriaged".to_string();
+        }
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= n {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn apply_mock(finding: &mut Finding) {
@@ -213,6 +321,7 @@ fn extract_json(content: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::scan::scan_source;
+    use std::time::Instant;
 
     fn cfg(mock: bool) -> TriageConfig {
         TriageConfig {
@@ -221,7 +330,9 @@ mod tests {
             base_url: "https://api.gmi-serving.com/v1".to_string(),
             api_key: String::new(),
             timeout: std::time::Duration::from_secs(5),
-            max_tokens: 4096,
+            max_tokens: 1024,
+            batch_bytes: 24 * 1024,
+            deadline: None,
         }
     }
 
@@ -243,7 +354,8 @@ mod tests {
             |f| f.rule == "weak_crypto" && f.snippet.to_ascii_lowercase().contains("checksum")
         ));
         assert!(findings.iter().any(|f| f.rule == "path_traversal"));
-        let calls = triage(&mut findings, &cfg(true));
+        let (calls, note) = triage(&mut findings, &cfg(true));
+        assert!(note.is_none(), "{note:?}");
         assert_eq!(calls.len(), 1);
         assert!(calls[0].mock);
         assert_eq!(calls[0].usage_source, "mock");
@@ -275,13 +387,13 @@ mod tests {
     #[test]
     fn missing_key_does_not_invent_usage() {
         let mut findings = scan_source("app.py", "os.system(\"ls \" + name)\n");
-        let calls = triage(&mut findings, &cfg(false));
+        let (calls, _) = triage(&mut findings, &cfg(false));
         assert_eq!(calls.len(), 1);
         assert!(!calls[0].mock);
         assert_eq!(calls[0].usage_source, "absent");
         assert_eq!(calls[0].prompt_tokens, None);
         assert!(calls[0].error.contains("GMI_MAAS_API_KEY"));
-        assert_eq!(findings[0].verdict, "unreviewed");
+        assert_eq!(findings[0].verdict, "untriaged");
     }
 
     #[test]
@@ -295,5 +407,21 @@ mod tests {
         assert_eq!(findings[0].verdict, "false_positive");
         assert_eq!(findings[0].severity, "low");
         assert_eq!(findings[0].fix, "Not reachable.");
+    }
+
+    #[test]
+    fn deadline_already_passed_keeps_findings_untriaged() {
+        let mut findings = scan_source("app.py", "os.system(\"ls \" + name)\n");
+        assert!(!findings.is_empty());
+        let before = findings.len();
+        let mut cfg = cfg(false);
+        cfg.api_key = "present".to_string();
+        cfg.deadline = Some(Instant::now());
+        let (calls, note) = triage(&mut findings, &cfg);
+        assert_eq!(findings.len(), before);
+        assert!(findings.iter().all(|f| f.verdict == "untriaged"));
+        assert!(calls.is_empty());
+        let note = note.expect("note");
+        assert!(note.contains("untriaged"), "{note}");
     }
 }

@@ -74,14 +74,18 @@ func (s *Store) Get(id string) (*Job, bool) {
 	return clone(job), true
 }
 
-func (s *Store) SetRunning(id string) {
+func (s *Store) SetStatus(id, status string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if job, ok := s.jobs[id]; ok {
-		job.Status = "running"
+	if job, ok := s.jobs[id]; ok && job.Status != "completed" && job.Status != "failed" {
+		job.Status = status
 		job.UpdatedAt = time.Now().UTC()
 		s.persistLocked(job)
 	}
+}
+
+func (s *Store) SetRunning(id string) {
+	s.SetStatus(id, "running")
 }
 
 func (s *Store) Finish(id string, rep report.Report) {

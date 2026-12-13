@@ -30,6 +30,8 @@ type Config struct {
 	QualityModel string
 	VulnModel    string
 	MaxTokens    int
+	BatchBytes   int
+	MaxBatches   int
 	RustBin      string
 	MaxBytes     int64
 	MaxFiles     int
@@ -52,15 +54,17 @@ func Load() Config {
 		BaseURL:      model.NormalizeBaseURL(env("GMI_MAAS_BASE_URL", DefaultBaseURL)),
 		QualityModel: env("QUALITY_MODEL", DefaultQualityModel),
 		VulnModel:    env("VULN_MODEL", DefaultVulnModel),
-		MaxTokens:    envInt("SCANNER_MAX_TOKENS", 4096),
+		MaxTokens:    envInt("SCANNER_MAX_TOKENS", model.DefaultMaxTokens),
+		BatchBytes:   envInt("SCANNER_BATCH_BYTES", 24*1024),
+		MaxBatches:   envInt("SCANNER_MAX_BATCHES", 6),
 		RustBin:      env("SCANNER_RUST_BIN", "vulnscan"),
 		MaxBytes:     envInt64("SCANNER_MAX_BYTES", 20<<20),
 		MaxFiles:     envInt("SCANNER_MAX_FILES", 1500),
 		MaxFileBytes: envInt64("SCANNER_MAX_FILE_BYTES", 512<<10),
 		FetchTimeout: secs("SCANNER_FETCH_TIMEOUT", 45),
-		ModelTimeout: secs("SCANNER_MODEL_TIMEOUT", 45),
-		JobTimeout:   secs("SCANNER_JOB_TIMEOUT", 180),
-		RustTimeout:  secs("SCANNER_RUST_TIMEOUT", 150),
+		ModelTimeout: secs("SCANNER_MODEL_TIMEOUT", 90),
+		JobTimeout:   secs("SCANNER_JOB_TIMEOUT", 600),
+		RustTimeout:  vulnTimeout(),
 		JobDir:       env("SCANNER_JOB_DIR", filepath.Join(os.TempDir(), "twin-scan-jobs")),
 		MaxPending:   envInt("SCANNER_MAX_PENDING", 8),
 		WorkDir:      env("SCANNER_WORK_DIR", filepath.Join(os.TempDir(), "twin-scan-work")),
@@ -110,4 +114,17 @@ func envInt64(key string, fallback int64) int64 {
 
 func secs(key string, fallback int) time.Duration {
 	return time.Duration(envInt(key, fallback)) * time.Second
+}
+
+// vulnTimeout is the whole vulnerability-agent budget. SCANNER_VULN_TIMEOUT
+// wins. SCANNER_RUST_TIMEOUT is the previous name and still applies when the
+// new variable is unset.
+func vulnTimeout() time.Duration {
+	if strings.TrimSpace(os.Getenv("SCANNER_VULN_TIMEOUT")) != "" {
+		return secs("SCANNER_VULN_TIMEOUT", 300)
+	}
+	if strings.TrimSpace(os.Getenv("SCANNER_RUST_TIMEOUT")) != "" {
+		return secs("SCANNER_RUST_TIMEOUT", 300)
+	}
+	return 300 * time.Second
 }
